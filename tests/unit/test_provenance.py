@@ -299,14 +299,14 @@ def test_entry_script_resolves_windows_exe_console_script_launchers(
     assert provenance.entry_script() == cli_file.resolve()
 
 
-def test_entry_script_unresolved_exe_and_malformed_record(tmp_path, monkeypatch):
+def test_entry_script_unresolved_exe_zipapp_and_malformed_record(tmp_path, monkeypatch):
     venv = tmp_path / "venv"
     site_packages = venv / "Lib" / "site-packages"
     scripts_dir = venv / "Scripts"
     scripts_dir.mkdir(parents=True)
 
     # 1. Unresolved Windows .exe (e.g. third-party site-packages tool) returns None,
-    #    never the binary .exe itself.
+    #    even when sys.argv[0] still points to the existing .exe file.
     wheel_exe = scripts_dir / "pytest.exe"
     wheel_exe.write_bytes(b"stub")
     wheel_cli = site_packages / "pytest" / "__init__.py"
@@ -326,23 +326,47 @@ def test_entry_script_unresolved_exe_and_malformed_record(tmp_path, monkeypatch)
         SimpleNamespace(__file__=str(wheel_exe / "__main__.py")),
     )
     monkeypatch.setitem(sys.modules, "pytest", SimpleNamespace(__file__=str(wheel_cli)))
-    monkeypatch.setattr(sys, "argv", [str(scripts_dir / "pytest")])
+    for argv0 in (str(scripts_dir / "pytest"), str(wheel_exe)):
+        monkeypatch.setattr(sys, "argv", [argv0])
+        assert provenance.entry_script() is None
+
+    # 2. Non-.exe archives (e.g. .pyz zipapps) are not unwrapped as Windows .exe stubs.
+    zipapp = tmp_path / "tool.pyz"
+    zipapp.write_bytes(b"zipapp")
+    monkeypatch.setitem(
+        sys.modules,
+        "__main__",
+        SimpleNamespace(__file__=str(zipapp / "__main__.py")),
+    )
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "nonexistent")])
     assert provenance.entry_script() is None
 
-    # 2. Malformed RECORD bytes fall back cleanly instead of raising UnicodeDecodeError.
-    bad_launcher = scripts_dir / "broken-cli"
-    bad_launcher.write_text("#!/usr/bin/env python\n")
-    dist_info = site_packages / "brokenpkg-0.1.0.dist-info"
-    dist_info.mkdir(parents=True)
-    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: brokenpkg\n")
-    (dist_info / "entry_points.txt").write_text(
-        "[console_scripts]\nbroken-cli = brokenpkg.cli:main\n"
-    )
-    (dist_info / "RECORD").write_bytes(b"\xff\xfe\x00invalid-utf8")
-    monkeypatch.setitem(
-        sys.modules, "__main__", SimpleNamespace(__file__=str(bad_launcher))
-    )
-    assert provenance.entry_script() == bad_launcher.resolve()
+    # 3. Malformed RECORD payloads (invalid UTF-8, non-integer size, extra columns)
+    #    fall back cleanly instead of raising UnicodeDecodeError / ValueError / TypeError.
+    for idx, payload in enumerate(
+        (
+            b"\xff\xfe\x00invalid-utf8",
+            b"../../Scripts/broken-cli-1,,not-an-int\n",
+            b"../../Scripts/broken-cli-2,,12,extra-col\n",
+        )
+    ):
+        name = f"broken-cli-{idx}"
+        bad_launcher = scripts_dir / name
+        bad_launcher.write_text("#!/usr/bin/env python\n")
+        dist_info = site_packages / f"brokenpkg_{idx}-0.1.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: brokenpkg-{idx}\n"
+        )
+        (dist_info / "entry_points.txt").write_text(
+            f"[console_scripts]\n{name} = brokenpkg_{idx}.cli:main\n"
+        )
+        (dist_info / "RECORD").write_bytes(payload)
+        monkeypatch.setitem(
+            sys.modules, "__main__", SimpleNamespace(__file__=str(bad_launcher))
+        )
+        monkeypatch.setattr(sys, "argv", [str(bad_launcher)])
+        assert provenance.entry_script() == bad_launcher.resolve()
 
 
 def test_entry_script_guards_non_record_site_packages_and_ambiguous(
@@ -399,17 +423,33 @@ def test_entry_script_guards_non_record_site_packages_and_ambiguous(
     )
     assert provenance.entry_script() == wheel_launcher.resolve()
 
-    # 3. Unloaded entry-point module falls back without importing.
-    monkeypatch.setitem(
-        sys.modules, "__main__", SimpleNamespace(__file__=str(launcher))
+    # 3. Unloaded entry-point module falls back without importing it (proven via importable sentinel).
+    sentinel_root = tmp_path / "sentinel_src"
+    sentinel_pkg = sentinel_root / "unloaded_boom"
+    sentinel_pkg.mkdir(parents=True)
+    (sentinel_pkg / "__init__.py").write_text(
+        "raise AssertionError('must not import')\n"
     )
-    monkeypatch.delitem(sys.modules, "mypkg.cli", raising=False)
-    assert provenance.entry_script() == launcher.resolve()
+    (sentinel_pkg / "cli.py").write_text("raise AssertionError('must not import')\n")
+    sentinel_launcher = scripts_dir / "boom-cli"
+    sentinel_launcher.write_text("#!/usr/bin/env python\n")
+    _write_dist_info(
+        site_packages,
+        "unloaded-boom",
+        "boom-cli",
+        "unloaded_boom.cli:main",
+        "../../bin/boom-cli",
+    )
+    monkeypatch.syspath_prepend(str(sentinel_root))
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(sentinel_launcher))
+    )
+    monkeypatch.delitem(sys.modules, "unloaded_boom", raising=False)
+    monkeypatch.delitem(sys.modules, "unloaded_boom.cli", raising=False)
+    assert provenance.entry_script() == sentinel_launcher.resolve()
 
-    # 4. Ambiguous match across two distributions owning the same launcher falls back.
-    other_cli = tmp_path / "src" / "otherpkg" / "cli.py"
-    other_cli.parent.mkdir(parents=True)
-    other_cli.write_text("def main():\n    pass\n")
+    # 4. Conflicting RECORD ownership across two distributions is rejected before
+    #    module/locality filtering (even when the second owner is unloaded or in site-packages).
     _write_dist_info(
         site_packages,
         "otherpkg",
@@ -418,9 +458,10 @@ def test_entry_script_guards_non_record_site_packages_and_ambiguous(
         "../../bin/my-trainer",
     )
     monkeypatch.setitem(
-        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(editable_cli))
+        sys.modules, "__main__", SimpleNamespace(__file__=str(launcher))
     )
     monkeypatch.setitem(
-        sys.modules, "otherpkg.cli", SimpleNamespace(__file__=str(other_cli))
+        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(editable_cli))
     )
+    monkeypatch.delitem(sys.modules, "otherpkg.cli", raising=False)
     assert provenance.entry_script() == launcher.resolve()

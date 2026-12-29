@@ -15,6 +15,7 @@ the owner's `jobs-artifacts` bucket.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import os
 import platform
@@ -59,7 +60,11 @@ def _existing_script(candidate: str | None) -> tuple[Path, bool] | None:
             return path.resolve(), False
         # Windows pip/uv .exe launchers execute an embedded zip whose
         # __main__.__file__ is ".../tool.exe/__main__.py".
-        if path.name == "__main__.py" and path.parent.is_file():
+        if (
+            path.name == "__main__.py"
+            and path.parent.suffix.lower() == ".exe"
+            and path.parent.is_file()
+        ):
             return path.parent.resolve(), True
     except (OSError, RuntimeError):
         return None
@@ -78,7 +83,7 @@ def _dist_owns_script(dist: metadata.Distribution | None, script: Path) -> bool:
         return False
     try:
         files = dist.files
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, csv.Error):
         return False
     if not files:
         return False
@@ -111,51 +116,60 @@ def _console_entry_points(script_name: str) -> list[metadata.EntryPoint]:
 
 
 def _resolve_console_script(script: Path) -> Path:
-    """Resolve an editable console-script launcher to its entry-point module."""
+    """Resolve a console-script launcher to a local (non-site-packages) entry module."""
     if script.suffix.lower() == ".py":
         return script
     script_name = _console_script_name(script)
-    matches: set[Path] = set()
-    for ep in _console_entry_points(script_name):
-        if not _dist_owns_script(ep.dist, script):
-            continue
-        try:
-            module_name = ep.module
-        except (AttributeError, ValueError):
-            continue
-        module = sys.modules.get(module_name)
-        mod_file = getattr(module, "__file__", None)
-        if not isinstance(mod_file, str) or not mod_file.endswith(".py"):
-            continue
-        if not os.path.isabs(mod_file):
-            continue
-        try:
-            resolved = Path(mod_file).resolve()
-            # Match local_modules()'s boundary: only editable/local packages, not site-packages wheels.
-            if (
-                resolved.is_file()
-                and "site-packages" not in resolved.parts
-                and "dist-packages" not in resolved.parts
-            ):
-                matches.add(resolved)
-        except (OSError, RuntimeError):
-            continue
-    return next(iter(matches)) if len(matches) == 1 else script
+    owners = [
+        ep
+        for ep in _console_entry_points(script_name)
+        if _dist_owns_script(ep.dist, script)
+    ]
+    if len(owners) != 1:
+        return script
+    ep = owners[0]
+    try:
+        module_name = ep.module
+    except (AttributeError, ValueError):
+        return script
+    module = sys.modules.get(module_name)
+    mod_file = getattr(module, "__file__", None)
+    if not isinstance(mod_file, str) or not mod_file.endswith(".py"):
+        return script
+    if not os.path.isabs(mod_file):
+        return script
+    try:
+        resolved = Path(mod_file).resolve()
+        # Match local_modules()'s boundary: only local modules outside site-packages/dist-packages.
+        if (
+            resolved.is_file()
+            and "site-packages" not in resolved.parts
+            and "dist-packages" not in resolved.parts
+        ):
+            return resolved
+    except (OSError, RuntimeError):
+        return script
+    return script
 
 
 def entry_script() -> Path | None:
     main = sys.modules.get("__main__")
     candidates = [getattr(main, "__file__", None), sys.argv[0] if sys.argv else None]
+    rejected_archives: set[Path] = set()
     for candidate in candidates:
         found = _existing_script(candidate)
         if found is None:
             continue
         script, unwrapped_archive = found
+        if script in rejected_archives:
+            continue
         resolved = _resolve_console_script(script)
         if resolved != script:
             return resolved
-        if not unwrapped_archive:
-            return script
+        if unwrapped_archive:
+            rejected_archives.add(script)
+            continue
+        return script
     return None
 
 
