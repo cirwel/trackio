@@ -50,12 +50,112 @@ def sha256_file(path: str | Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def _existing_script(candidate: str | None) -> tuple[Path, bool] | None:
+    if not candidate or candidate in ("-c", "-m"):
+        return None
+    path = Path(candidate)
+    try:
+        if path.is_file():
+            return path.resolve(), False
+        # Windows pip/uv .exe launchers execute an embedded zip whose
+        # __main__.__file__ is ".../tool.exe/__main__.py".
+        if path.name == "__main__.py" and path.parent.is_file():
+            return path.parent.resolve(), True
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _console_script_name(script: Path) -> str:
+    name = script.name
+    if name.lower().endswith(".exe"):
+        return name[:-4]
+    return name
+
+
+def _dist_owns_script(dist: metadata.Distribution | None, script: Path) -> bool:
+    if dist is None:
+        return False
+    try:
+        files = dist.files
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not files:
+        return False
+    target = script.name.lower() if sys.platform == "win32" else script.name
+    for file in files:
+        file_name = file.name.lower() if sys.platform == "win32" else file.name
+        if file_name != target:
+            continue
+        try:
+            if Path(file.locate()).resolve() == script:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
+def _console_entry_points(script_name: str) -> list[metadata.EntryPoint]:
+    try:
+        if sys.platform == "win32":
+            target = script_name.lower()
+            return [
+                ep
+                for ep in metadata.entry_points(group="console_scripts")
+                if ep.name.lower() == target
+            ]
+        return list(metadata.entry_points(group="console_scripts", name=script_name))
+    except Exception:
+        # Malformed distribution metadata must never break run initialization.
+        return []
+
+
+def _resolve_console_script(script: Path) -> Path:
+    """Resolve an editable console-script launcher to its entry-point module."""
+    if script.suffix.lower() == ".py":
+        return script
+    script_name = _console_script_name(script)
+    matches: set[Path] = set()
+    for ep in _console_entry_points(script_name):
+        if not _dist_owns_script(ep.dist, script):
+            continue
+        try:
+            module_name = ep.module
+        except (AttributeError, ValueError):
+            continue
+        module = sys.modules.get(module_name)
+        mod_file = getattr(module, "__file__", None)
+        if not isinstance(mod_file, str) or not mod_file.endswith(".py"):
+            continue
+        if not os.path.isabs(mod_file):
+            continue
+        try:
+            resolved = Path(mod_file).resolve()
+            # Match local_modules()'s boundary: only editable/local packages, not site-packages wheels.
+            if (
+                resolved.is_file()
+                and "site-packages" not in resolved.parts
+                and "dist-packages" not in resolved.parts
+            ):
+                matches.add(resolved)
+        except (OSError, RuntimeError):
+            continue
+    return next(iter(matches)) if len(matches) == 1 else script
+
+
 def entry_script() -> Path | None:
     main = sys.modules.get("__main__")
     candidates = [getattr(main, "__file__", None), sys.argv[0] if sys.argv else None]
     for candidate in candidates:
-        if candidate and candidate not in ("-c", "-m") and Path(candidate).is_file():
-            return Path(candidate).resolve()
+        found = _existing_script(candidate)
+        if found is None:
+            continue
+        script, unwrapped_archive = found
+        resolved = _resolve_console_script(script)
+        if resolved != script:
+            return resolved
+        if not unwrapped_archive:
+            return script
     return None
 
 

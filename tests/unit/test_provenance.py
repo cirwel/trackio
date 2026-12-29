@@ -194,3 +194,233 @@ def test_cli_verify_exit_codes(temp_dir, script, tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 1
+
+
+def _write_dist_info(
+    site_packages: Path,
+    dist_name: str,
+    script_name: str,
+    entry_value: str,
+    record_relpath: str,
+) -> None:
+    dist_info = site_packages / f"{dist_name}-0.1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist_name}\n")
+    (dist_info / "entry_points.txt").write_text(
+        f"[console_scripts]\n{script_name} = {entry_value}\n"
+    )
+    (dist_info / "RECORD").write_text(f"{record_relpath},,\n")
+
+
+def test_entry_script_resolves_editable_console_script_via_record(
+    tmp_path, monkeypatch
+):
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "site-packages"
+    scripts_dir = venv / "bin"
+    scripts_dir.mkdir(parents=True)
+    launcher = scripts_dir / "my-trainer"
+    launcher.write_text("#!/usr/bin/env python\nfrom mypkg.cli import main\nmain()\n")
+    _write_dist_info(
+        site_packages,
+        "mypkg",
+        "my-trainer",
+        "mypkg.cli:main",
+        "../../bin/my-trainer",
+    )
+
+    pkg_dir = tmp_path / "src" / "mypkg"
+    pkg_dir.mkdir(parents=True)
+    cli_file = pkg_dir / "cli.py"
+    cli_file.write_text("def main():\n    pass\n")
+    helper_file = pkg_dir / "helper.py"
+    helper_file.write_text("VALUE = 1\n")
+
+    monkeypatch.syspath_prepend(str(site_packages))
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(launcher))
+    )
+    monkeypatch.setitem(
+        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(cli_file))
+    )
+    monkeypatch.setitem(
+        sys.modules, "mypkg.helper", SimpleNamespace(__file__=str(helper_file))
+    )
+
+    assert provenance.entry_script() == cli_file.resolve()
+    code = provenance.code_provenance()
+    assert code is not None
+    assert code["path"] == "cli.py"
+    assert code["sha256"] == provenance.sha256_file(cli_file)
+    assert code["files"] == {"helper.py": provenance.sha256_file(helper_file)}
+
+
+@pytest.mark.parametrize(
+    ("launcher_name", "main_file_suffix", "simulate_nt"),
+    [
+        ("my-trainer.exe", "__main__.py", False),
+        ("MY-TRAINER.EXE", "__main__.py", True),
+    ],
+)
+def test_entry_script_resolves_windows_exe_console_script_launchers(
+    tmp_path, monkeypatch, launcher_name, main_file_suffix, simulate_nt
+):
+    venv = tmp_path / "venv"
+    site_packages = venv / "Lib" / "site-packages"
+    scripts_dir = venv / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    launcher = scripts_dir / launcher_name
+    launcher.write_bytes(b"stub")
+    _write_dist_info(
+        site_packages,
+        "mypkg",
+        "my-trainer",
+        "mypkg.cli:main",
+        f"../../Scripts/{launcher_name}",
+    )
+
+    cli_file = tmp_path / "src" / "mypkg" / "cli.py"
+    cli_file.parent.mkdir(parents=True)
+    cli_file.write_text("def main():\n    pass\n")
+
+    if simulate_nt:
+        monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.syspath_prepend(str(site_packages))
+    monkeypatch.setitem(
+        sys.modules,
+        "__main__",
+        SimpleNamespace(__file__=str(launcher / main_file_suffix)),
+    )
+    monkeypatch.setitem(
+        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(cli_file))
+    )
+    monkeypatch.setattr(sys, "argv", [str(scripts_dir / "my-trainer")])
+
+    assert provenance.entry_script() == cli_file.resolve()
+
+
+def test_entry_script_unresolved_exe_and_malformed_record(tmp_path, monkeypatch):
+    venv = tmp_path / "venv"
+    site_packages = venv / "Lib" / "site-packages"
+    scripts_dir = venv / "Scripts"
+    scripts_dir.mkdir(parents=True)
+
+    # 1. Unresolved Windows .exe (e.g. third-party site-packages tool) returns None,
+    #    never the binary .exe itself.
+    wheel_exe = scripts_dir / "pytest.exe"
+    wheel_exe.write_bytes(b"stub")
+    wheel_cli = site_packages / "pytest" / "__init__.py"
+    wheel_cli.parent.mkdir(parents=True)
+    wheel_cli.write_text("pass\n")
+    _write_dist_info(
+        site_packages,
+        "pytest-fake",
+        "pytest",
+        "pytest:main",
+        "../../Scripts/pytest.exe",
+    )
+    monkeypatch.syspath_prepend(str(site_packages))
+    monkeypatch.setitem(
+        sys.modules,
+        "__main__",
+        SimpleNamespace(__file__=str(wheel_exe / "__main__.py")),
+    )
+    monkeypatch.setitem(sys.modules, "pytest", SimpleNamespace(__file__=str(wheel_cli)))
+    monkeypatch.setattr(sys, "argv", [str(scripts_dir / "pytest")])
+    assert provenance.entry_script() is None
+
+    # 2. Malformed RECORD bytes fall back cleanly instead of raising UnicodeDecodeError.
+    bad_launcher = scripts_dir / "broken-cli"
+    bad_launcher.write_text("#!/usr/bin/env python\n")
+    dist_info = site_packages / "brokenpkg-0.1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: brokenpkg\n")
+    (dist_info / "entry_points.txt").write_text(
+        "[console_scripts]\nbroken-cli = brokenpkg.cli:main\n"
+    )
+    (dist_info / "RECORD").write_bytes(b"\xff\xfe\x00invalid-utf8")
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(bad_launcher))
+    )
+    assert provenance.entry_script() == bad_launcher.resolve()
+
+
+def test_entry_script_guards_non_record_site_packages_and_ambiguous(
+    tmp_path, monkeypatch
+):
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "site-packages"
+    scripts_dir = venv / "bin"
+    scripts_dir.mkdir(parents=True)
+
+    # 1. Unrelated script with the same name outside RECORD is left alone.
+    user_script = tmp_path / "my-trainer"
+    user_script.write_text("print('local script')\n")
+    launcher = scripts_dir / "my-trainer"
+    launcher.write_text("#!/usr/bin/env python\n")
+    _write_dist_info(
+        site_packages,
+        "mypkg",
+        "my-trainer",
+        "mypkg.cli:main",
+        "../../bin/my-trainer",
+    )
+    editable_cli = tmp_path / "src" / "mypkg" / "cli.py"
+    editable_cli.parent.mkdir(parents=True)
+    editable_cli.write_text("def main():\n    pass\n")
+
+    monkeypatch.syspath_prepend(str(site_packages))
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(user_script))
+    )
+    monkeypatch.setitem(
+        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(editable_cli))
+    )
+    assert provenance.entry_script() == user_script.resolve()
+
+    # 2. Third-party tool installed in site-packages (e.g. pytest) is not swapped.
+    wheel_launcher = scripts_dir / "thirdparty"
+    wheel_launcher.write_text("#!/usr/bin/env python\n")
+    wheel_cli = site_packages / "thirdparty" / "cli.py"
+    wheel_cli.parent.mkdir(parents=True)
+    wheel_cli.write_text("def main():\n    pass\n")
+    _write_dist_info(
+        site_packages,
+        "thirdparty",
+        "thirdparty",
+        "thirdparty.cli:main",
+        "../../bin/thirdparty",
+    )
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(wheel_launcher))
+    )
+    monkeypatch.setitem(
+        sys.modules, "thirdparty.cli", SimpleNamespace(__file__=str(wheel_cli))
+    )
+    assert provenance.entry_script() == wheel_launcher.resolve()
+
+    # 3. Unloaded entry-point module falls back without importing.
+    monkeypatch.setitem(
+        sys.modules, "__main__", SimpleNamespace(__file__=str(launcher))
+    )
+    monkeypatch.delitem(sys.modules, "mypkg.cli", raising=False)
+    assert provenance.entry_script() == launcher.resolve()
+
+    # 4. Ambiguous match across two distributions owning the same launcher falls back.
+    other_cli = tmp_path / "src" / "otherpkg" / "cli.py"
+    other_cli.parent.mkdir(parents=True)
+    other_cli.write_text("def main():\n    pass\n")
+    _write_dist_info(
+        site_packages,
+        "otherpkg",
+        "my-trainer",
+        "otherpkg.cli:main",
+        "../../bin/my-trainer",
+    )
+    monkeypatch.setitem(
+        sys.modules, "mypkg.cli", SimpleNamespace(__file__=str(editable_cli))
+    )
+    monkeypatch.setitem(
+        sys.modules, "otherpkg.cli", SimpleNamespace(__file__=str(other_cli))
+    )
+    assert provenance.entry_script() == launcher.resolve()
